@@ -212,6 +212,15 @@ void dtls_srtp_reset_session(dtls_srtp_t *dtls_srtp, dtls_srtp_role_t role);
 dtls_srtp_role_t dtls_srtp_get_role(dtls_srtp_t *dtls_srtp);
 
 /**
+ * @brief  Check whether DTLS handshake has completed and SRTP keys are active
+ *
+ * @param[in]  dtls_srtp  DTLS SRTP instance
+ *
+ * @return true if connected
+ */
+bool dtls_srtp_is_connected(dtls_srtp_t *dtls_srtp);
+
+/**
  * @brief  Write data through DTLS
  *
  * @param[in]  dtls_srtp  DTLS SRTP instance

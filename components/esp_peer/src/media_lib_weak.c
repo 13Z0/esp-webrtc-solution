@@ -62,14 +62,38 @@ int WEAK media_lib_mutex_lock(media_lib_mutex_handle_t mutex, uint32_t timeout)
     if (timeout != 0xFFFFFFFF) {
         timeout = pdMS_TO_TICKS(timeout);
     }
-    return xSemaphoreTakeRecursive(mutex, timeout);
+    return xSemaphoreTakeRecursive(mutex, timeout) == pdTRUE ? 0 : -1;
 }
 
 int WEAK media_lib_mutex_unlock(media_lib_mutex_handle_t mutex) {
     if (mutex == NULL) {
         return -1;
     }
-    xSemaphoreGive((QueueHandle_t)mutex);
+    return xSemaphoreGiveRecursive((SemaphoreHandle_t)mutex) == pdTRUE ? 0 : -1;
+}
+
+int WEAK media_lib_sema_create(media_lib_sema_handle_t *sema)
+{
+    if (!sema) return -1;
+    *sema = xSemaphoreCreateBinary();
+    return *sema ? 0 : -1;
+}
+
+int WEAK media_lib_sema_lock(media_lib_sema_handle_t sema, uint32_t timeout)
+{
+    TickType_t ticks = timeout == MEDIA_LIB_MAX_LOCK_TIME ? portMAX_DELAY : pdMS_TO_TICKS(timeout);
+    return sema && xSemaphoreTake((SemaphoreHandle_t)sema, ticks) == pdTRUE ? 0 : -1;
+}
+
+int WEAK media_lib_sema_unlock(media_lib_sema_handle_t sema)
+{
+    return sema && xSemaphoreGive((SemaphoreHandle_t)sema) == pdTRUE ? 0 : -1;
+}
+
+int WEAK media_lib_sema_destroy(media_lib_sema_handle_t sema)
+{
+    if (!sema) return -1;
+    vSemaphoreDelete((SemaphoreHandle_t)sema);
     return 0;
 }
 

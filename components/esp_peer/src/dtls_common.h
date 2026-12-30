@@ -40,9 +40,71 @@
     }
 
 #ifdef DTLS_SIGN_ONCE
-static unsigned char s_cached_cert_pem[DTLS_CERT_PEM_BUF_SIZE];
-static unsigned char s_cached_key_pem[DTLS_CERT_PEM_BUF_SIZE];
+/* Exact-size heap copies of the one-time self-signed PEM; avoids 4 KiB of static BSS. */
+static unsigned char *s_cached_cert_pem = NULL;
+static unsigned char *s_cached_key_pem = NULL;
+static size_t s_cached_cert_pem_len = 0;
+static size_t s_cached_key_pem_len = 0;
 static bool s_cached_cert_ready = false;
+
+static void dtls_srtp_clear_cached_pem(void)
+{
+    free(s_cached_cert_pem);
+    free(s_cached_key_pem);
+    s_cached_cert_pem = NULL;
+    s_cached_key_pem = NULL;
+    s_cached_cert_pem_len = 0;
+    s_cached_key_pem_len = 0;
+    s_cached_cert_ready = false;
+}
+
+static int dtls_srtp_store_cached_pem(const unsigned char *cert_pem, mbedtls_pk_context *pkey)
+{
+    unsigned char *key_tmp = (unsigned char *)malloc(DTLS_CERT_PEM_BUF_SIZE);
+    unsigned char *cert_copy = NULL;
+    unsigned char *key_copy = NULL;
+    size_t cert_len;
+    size_t key_len;
+    int ret;
+
+    if (key_tmp == NULL || cert_pem == NULL || pkey == NULL) {
+        free(key_tmp);
+        return -1;
+    }
+    ret = mbedtls_pk_write_key_pem(pkey, key_tmp, DTLS_CERT_PEM_BUF_SIZE);
+    if (ret != 0) {
+        ESP_LOGE(TAG, "mbedtls_pk_write_key_pem failed, ret=%d", ret);
+        free(key_tmp);
+        return ret;
+    }
+    cert_len = strlen((const char *)cert_pem) + 1;
+    key_len = strlen((const char *)key_tmp) + 1;
+    if (cert_len <= 1 || cert_len > DTLS_CERT_PEM_BUF_SIZE ||
+        key_len <= 1 || key_len > DTLS_CERT_PEM_BUF_SIZE) {
+        ESP_LOGE(TAG, "Cached PEM length invalid cert=%u key=%u",
+                 (unsigned)cert_len, (unsigned)key_len);
+        free(key_tmp);
+        return -1;
+    }
+    cert_copy = (unsigned char *)malloc(cert_len);
+    key_copy = (unsigned char *)malloc(key_len);
+    if (cert_copy == NULL || key_copy == NULL) {
+        free(cert_copy);
+        free(key_copy);
+        free(key_tmp);
+        return -1;
+    }
+    memcpy(cert_copy, cert_pem, cert_len);
+    memcpy(key_copy, key_tmp, key_len);
+    free(key_tmp);
+    dtls_srtp_clear_cached_pem();
+    s_cached_cert_pem = cert_copy;
+    s_cached_key_pem = key_copy;
+    s_cached_cert_pem_len = cert_len;
+    s_cached_key_pem_len = key_len;
+    s_cached_cert_ready = true;
+    return 0;
+}
 #endif
 
 extern void measure_start(const char *tag);
@@ -81,6 +143,17 @@ static void dtls_srtp_conf_cipher_pref(mbedtls_ssl_config *conf)
         MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         0,
     };
+#if defined(CONFIG_MBEDTLS_HARDWARE_GCM) && defined(CONFIG_SOC_AES_SUPPORT_GCM)
+    static const int gcm_first[] = {
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+#if defined(CONFIG_MBEDTLS_CHACHAPOLY_C) || defined(MBEDTLS_CHACHAPOLY_C)
+        MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+#endif
+        0,
+    };
+#endif
 /* Prefer sdkconfig flag: MBEDTLS_CHACHAPOLY_C is internal in Mbed TLS 4 / TF-PSA. */
 #if defined(CONFIG_MBEDTLS_CHACHAPOLY_C) || defined(MBEDTLS_CHACHAPOLY_C)
     static const int chacha_first[] = {
@@ -103,7 +176,15 @@ static void dtls_srtp_conf_cipher_pref(mbedtls_ssl_config *conf)
         ESP_LOGW(TAG, "DTLS cipher pref: ChaCha requested but not compiled in");
 #endif
     } else {
+#if defined(CONFIG_MBEDTLS_HARDWARE_GCM) && defined(CONFIG_SOC_AES_SUPPORT_GCM)
+        mbedtls_ssl_conf_ciphersuites(conf, gcm_first);
+        ESP_LOGI(TAG, "DTLS cipher pref: auto (HW AES-128-GCM first)");
+#elif defined(CONFIG_MBEDTLS_CHACHAPOLY_C) || defined(MBEDTLS_CHACHAPOLY_C)
+        mbedtls_ssl_conf_ciphersuites(conf, chacha_first);
+        ESP_LOGI(TAG, "DTLS cipher pref: auto (ChaCha20-Poly1305 first)");
+#else
         ESP_LOGI(TAG, "DTLS cipher pref: auto (mbedtls default order)");
+#endif
     }
 }
 
@@ -836,6 +917,11 @@ dtls_srtp_role_t dtls_srtp_get_role(dtls_srtp_t *dtls_srtp)
     return dtls_srtp->role;
 }
 
+bool dtls_srtp_is_connected(dtls_srtp_t *dtls_srtp)
+{
+    return dtls_srtp != NULL && dtls_srtp->state == DTLS_SRTP_STATE_CONNECTED;
+}
+
 int dtls_srtp_write(dtls_srtp_t *dtls_srtp, const unsigned char *buf, size_t len)
 {
     int ret;
@@ -872,6 +958,9 @@ int dtls_srtp_read(dtls_srtp_t *dtls_srtp, unsigned char *buf, size_t len)
         measure_stop("ssl_read");
         if (ret > 0) {
             read_bytes += ret;
+            if (mbedtls_ssl_get_bytes_avail(&dtls_srtp->ssl) == 0) {
+                break;
+            }
             continue;
         } else if (ret == 0 || ret == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ||
                    ret == MBEDTLS_ERR_SSL_CLIENT_RECONNECT) {

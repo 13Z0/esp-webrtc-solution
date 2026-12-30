@@ -94,6 +94,18 @@ int esp_peer_update_ice_info(esp_peer_handle_t handle, esp_peer_role_t role, esp
     return ESP_PEER_ERR_NOT_SUPPORT;
 }
 
+int esp_peer_restart_ice(esp_peer_handle_t handle)
+{
+    if (handle == NULL) {
+        return ESP_PEER_ERR_INVALID_ARG;
+    }
+    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
+    if (peer->ops.restart_ice) {
+        return peer->ops.restart_ice(peer->handle);
+    }
+    return ESP_PEER_ERR_NOT_SUPPORT;
+}
+
 int esp_peer_send_msg(esp_peer_handle_t handle, esp_peer_msg_t *msg)
 {
     if (handle == NULL) {
@@ -210,6 +222,19 @@ int esp_peer_close(esp_peer_handle_t handle)
  * @brief  Following API may specially supported by peer default
  *         Add Weak implementation to avoid build issue if using other PeerConnection implement
  */
+int WEAK peer_default_send_data_blocking(const esp_peer_ops_t *ops, esp_peer_handle_t handle,
+                                         esp_peer_data_frame_t *frame)
+{
+    return ESP_PEER_ERR_NOT_SUPPORT;
+}
+
+int esp_peer_send_data_blocking(esp_peer_handle_t handle, esp_peer_data_frame_t *frame)
+{
+    if (!handle || !frame) return ESP_PEER_ERR_INVALID_ARG;
+    peer_wrapper_t *peer = (peer_wrapper_t *)handle;
+    return peer_default_send_data_blocking(&peer->ops, peer->handle, frame);
+}
+
 int WEAK peer_default_get_paired_addr(esp_peer_handle_t handle, esp_peer_addr_t *addr)
 {
     return ESP_PEER_ERR_NOT_SUPPORT;

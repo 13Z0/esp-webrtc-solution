@@ -6,6 +6,8 @@
  */
 
 #include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -245,8 +247,59 @@ RETRY:
     return ret;
 }
 
+static int udp_socket_finish_recv(int target_fd, esp_peer_addr_t *addr, uint8_t *buf, int len, int flags)
+{
+    struct sockaddr_storage addr_storage;
+    socklen_t addr_len = sizeof(addr_storage);
+    measure_start("recvfrom");
+    int ret = recvfrom(target_fd, buf, len, flags, (struct sockaddr *)&addr_storage, &addr_len);
+    measure_stop("recvfrom");
+    if (ret < 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            return 0;
+        }
+        ESP_LOGE(TAG, "Failed to recvfrom: %s", strerror(errno));
+        return -1;
+    } else if (ret == 0) {
+        ESP_LOGW(TAG, "socket connection should be closed");
+        return -1;
+    }
+    if (addr_storage.ss_family == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&addr_storage;
+        addr->family = AF_INET;
+        addr->port = ntohs(sin->sin_port);
+        memcpy(addr->ipv4, &sin->sin_addr.s_addr, 4);
+    } else if (addr_storage.ss_family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&addr_storage;
+        addr->family = AF_INET6;
+        addr->port = ntohs(sin6->sin6_port);
+        memcpy(addr->ipv6, &sin6->sin6_addr, 16);
+    }
+    return ret;
+}
+
+static int udp_socket_try_nonblock_recv(udp_socket_t *udp_socket, esp_peer_addr_t *addr, uint8_t *buf, int len)
+{
+    if (udp_socket->fd >= 0) {
+        int ret = udp_socket_finish_recv(udp_socket->fd, addr, buf, len, MSG_DONTWAIT);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+    if (udp_socket->ipv6_fd >= 0) {
+        return udp_socket_finish_recv(udp_socket->ipv6_fd, addr, buf, len, MSG_DONTWAIT);
+    }
+    return 0;
+}
+
 static int udp_socket_recv_dispatch(udp_socket_t *udp_socket, esp_peer_addr_t *addr, uint8_t *buf, int len, struct timeval *tv)
 {
+    /* Fast path: drain ready datagrams without lwIP select() overhead. */
+    int fast = udp_socket_try_nonblock_recv(udp_socket, addr, buf, len);
+    if (fast != 0 || (tv->tv_sec == 0 && tv->tv_usec == 0)) {
+        return fast;
+    }
+
     fd_set read_set;
     int max_fd = -1;
     FD_ZERO(&read_set);
@@ -264,49 +317,29 @@ static int udp_socket_recv_dispatch(udp_socket_t *udp_socket, esp_peer_addr_t *a
         return -1;
     }
 
+    measure_start("select");
     int ret = select(max_fd + 1, &read_set, NULL, NULL, tv);
+    measure_stop("select");
     if (ret < 0) {
+        /* udp_socket_close clears both descriptors before waking select.
+         * lwIP reports EBADF for this intentional disconnect/restart. */
+        if (errno == EBADF && udp_socket->fd < 0 && udp_socket->ipv6_fd < 0) {
+            return 0;
+        }
         ESP_LOGE(TAG, "Failed to select: %s", strerror(errno));
         return -1;
     } else if (ret == 0) {
         return 0;
     }
 
-    struct sockaddr_storage addr_storage;
-    socklen_t addr_len = sizeof(addr_storage);
     int target_fd = -1;
-
     if (udp_socket->fd >= 0 && FD_ISSET(udp_socket->fd, &read_set)) {
         target_fd = udp_socket->fd;
     } else if (udp_socket->ipv6_fd >= 0 && FD_ISSET(udp_socket->ipv6_fd, &read_set)) {
         target_fd = udp_socket->ipv6_fd;
     }
-
     if (target_fd >= 0) {
-        ret = recvfrom(target_fd, buf, len, 0, (struct sockaddr *)&addr_storage, &addr_len);
-        if (ret < 0) {
-            if (errno == EWOULDBLOCK) {
-                return 0;
-            } else {
-                ESP_LOGE(TAG, "Failed to recvfrom: %s", strerror(errno));
-                return -1;
-            }
-        } else if (ret == 0) {
-            ESP_LOGW(TAG, "socket connection should be closed");
-            return -1;
-        }
-        if (addr_storage.ss_family == AF_INET) {
-            struct sockaddr_in *sin = (struct sockaddr_in *)&addr_storage;
-            addr->family = AF_INET;
-            addr->port = ntohs(sin->sin_port);
-            memcpy(addr->ipv4, &sin->sin_addr.s_addr, 4);
-        } else if (addr_storage.ss_family == AF_INET6) {
-            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&addr_storage;
-            addr->family = AF_INET6;
-            addr->port = ntohs(sin6->sin6_port);
-            memcpy(addr->ipv6, &sin6->sin6_addr, 16);
-        }
-        return ret;
+        return udp_socket_finish_recv(target_fd, addr, buf, len, 0);
     }
     return 0;
 }

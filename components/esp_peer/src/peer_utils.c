@@ -46,6 +46,16 @@ int peer_atomic_exchange(atomic_int *v, int n)
     return atomic_exchange(v, n);
 }
 
+int peer_atomic_or(atomic_int *v, int mask)
+{
+    return atomic_fetch_or(v, mask);
+}
+
+int peer_atomic_and(atomic_int *v, int mask)
+{
+    return atomic_fetch_and(v, mask);
+}
+
 esp_peer_dtls_cipher_pref_t peer_get_dtls_cipher_pref(void)
 {
     return s_dtls_cipher_pref;

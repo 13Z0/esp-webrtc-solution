@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.7.0
+
+### Features
+
+- Added browser-aligned ICE restart API (`esp_peer_restart_ice()`), supporting multiple consecutive restarts while preserving the existing DTLS/SCTP session when DTLS parameters are unchanged
+- Added blocking reliable data-channel send API (`esp_peer_send_data_blocking()`) for sending large messages with small TX buffers from a separate producer task
+- Added DTLS cipher preference API (`esp_peer_set_dtls_cipher_pref()`) and hardware-aware default cipher selection (prefers hardware AES-128-GCM on ESP32-S31/P4 and ChaCha20-Poly1305 on ESP32-S3)
+- Added SCTP full-duplex stress test, throughput benchmark suite, and expanded browser/RFC ICE restart test coverage
+- Added SCTP performance and tuning notes (`sctp_notes.md`)
+
+### Enhancements
+
+- Substantially improved SCTP data-channel throughput and receive performance across ESP32-S3, ESP32-S31, and PC hosts
+- Improved UDP and DTLS packet receive efficiency and reduced per-packet latency
+- Reduced internal RAM usage in peer connection state
+- Refine the RAM consume of static libesp_peer.a and libpeer_default.a
+
+### Bug Fixes
+
+- Fixed SCTP receive stall and buffer-exhaustion lockups under sustained full-duplex traffic and packet loss (verified with a 2-hour continuous stress test on ESP32-S3)
+- Fixed DTLS handshake failure with Pion by omitting the CertificateRequest CA list
+- Fixed SCTP protocol and flow-control edge cases (channel type handling, receive window signaling, and retransmission behavior)
+
 ## v1.6.1
 
 ### Bug Fixes

@@ -88,6 +88,7 @@ Easily migrate from browser-style WebRTC code to the embedded `esp_peer` API. Re
 | `pc.ontrack`                                       | `.on_audio_data` / `.on_video_data` | Media reception                   |
 | `pc.ondatachannel`                                 | `.on_data` callback                 | Data channel messages             |
 | `createOffer()` / `createAnswer()`                 | `esp_peer_new_connection()`         | Auto-generates SDP                |
+| `pc.restartIce()`                                  | `esp_peer_restart_ice()`            | New ICE credentials; re-offer SDP |
 | `setLocalDescription()` / `setRemoteDescription()` | `esp_peer_send_msg()`               | Exchange SDP manually             |
 | `dataChannel.send()`                               | `esp_peer_send_data()`              | Send data via SCTP                |
 | Manual event loop                                  | `esp_peer_main_loop()`              | Handled in background task        |

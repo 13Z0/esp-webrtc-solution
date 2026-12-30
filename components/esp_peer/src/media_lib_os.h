@@ -20,6 +20,7 @@ extern "C" {
 #define MEDIA_LIB_MAX_LOCK_TIME 0xFFFFFFFF
 
 typedef void* media_lib_mutex_handle_t;
+typedef void* media_lib_sema_handle_t;
 
 void* media_lib_malloc(size_t size);
 
@@ -34,6 +35,14 @@ int media_lib_mutex_destroy(media_lib_mutex_handle_t mutex);
 int media_lib_mutex_lock(media_lib_mutex_handle_t mutex, uint32_t timeout);
 
 int media_lib_mutex_unlock(media_lib_mutex_handle_t mutex);
+
+int media_lib_sema_create(media_lib_sema_handle_t *sema);
+
+int media_lib_sema_lock(media_lib_sema_handle_t sema, uint32_t timeout);
+
+int media_lib_sema_unlock(media_lib_sema_handle_t sema);
+
+int media_lib_sema_destroy(media_lib_sema_handle_t sema);
 
 void media_lib_thread_sleep(int ms);
 
