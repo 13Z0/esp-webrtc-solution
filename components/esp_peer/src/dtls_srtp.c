@@ -74,13 +74,10 @@ static int dtls_srtp_selfsign_cert(dtls_srtp_t *dtls_srtp, bool export_for_cache
     }
     if (export_for_cache) {
 #ifdef DTLS_SIGN_ONCE
-        ret = mbedtls_pk_write_key_pem(&dtls_srtp->pkey, s_cached_key_pem, sizeof(s_cached_key_pem));
+        ret = dtls_srtp_store_cached_pem(cert_buf, &dtls_srtp->pkey);
         if (ret != 0) {
-            ESP_LOGE(TAG, "mbedtls_pk_write_key_pem failed, ret=%d", ret);
             goto _exit;
         }
-        memcpy(s_cached_cert_pem, cert_buf, sizeof(s_cached_cert_pem));
-        s_cached_cert_ready = true;
 #endif
     }
     ret = 0;
@@ -105,11 +102,9 @@ static int dtls_srtp_try_gen_cert(dtls_srtp_t *dtls_srtp)
     }
 #ifdef DTLS_SIGN_ONCE
     if (s_cached_cert_ready) {
-        size_t cert_pem_len = strlen((const char *)s_cached_cert_pem) + 1;
-        size_t key_pem_len = strlen((const char *)s_cached_key_pem) + 1;
-        ret = mbedtls_x509_crt_parse(&dtls_srtp->cert, s_cached_cert_pem, cert_pem_len);
+        ret = mbedtls_x509_crt_parse(&dtls_srtp->cert, s_cached_cert_pem, s_cached_cert_pem_len);
         if (ret == 0) {
-            ret = mbedtls_pk_parse_key(&dtls_srtp->pkey, s_cached_key_pem, key_pem_len, NULL, 0,
+            ret = mbedtls_pk_parse_key(&dtls_srtp->pkey, s_cached_key_pem, s_cached_key_pem_len, NULL, 0,
                                        mbedtls_ctr_drbg_random, &dtls_srtp->ctr_drbg);
         }
         if (ret == 0) {

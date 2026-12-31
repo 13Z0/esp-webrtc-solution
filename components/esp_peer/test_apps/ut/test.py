@@ -479,13 +479,46 @@ def run_pc_case(
     if browser_turn_tcp:
         cmd.append("--browser-turn-tcp")
 
+    stress = scenario == "stress_sctp"
+    cipher = (os.environ.get("BENCH_CIPHER") or "auto") if stress or scenario == "bench" else "auto"
+    expected = {"auto": "", "gcm": "AES-128-GCM", "chacha": "CHACHA20-POLY1305"}.get(cipher)
+    if expected is None:
+        raise ValueError("BENCH_CIPHER must be auto, chacha or gcm")
+    seconds = int(os.environ.get("STRESS_SECONDS", "7200")) if stress else 0
+    log = None
+    if stress:
+        if not 10 <= seconds <= 86400 or seconds % 10:
+            raise ValueError("STRESS_SECONDS must be a multiple of 10 from 10 to 86400")
+        path = Path(os.environ.get("STRESS_LOG", time.strftime("stress_sctp_%Y%m%d_%H%M%S.jsonl")))
+        log = path.open("x", encoding="utf-8", buffering=1)
+        print(f"[peer-ut] samples: {path.resolve()}", flush=True)
+
+    def record(obj):
+        if log is not None:
+            log.write(json.dumps(dict(timestamp=time.time(), **obj), separators=(",", ":")) + "\n")
+
     print(f"[peer-ut] harness {host_ip}:{http_port} via {net_source}", flush=True)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(UT_DIR))
     signaling_url = None
     result_obj = None
+    samples = 0
+    summary = None
+    cursor = mon.mark()
+
+    def record_queries():
+        nonlocal cursor
+        if stress:
+            with mon._lock:
+                lines = mon.lines[cursor:]
+                cursor = len(mon.lines)
+            kept = [line for line in lines if any(tag in line for tag in
+                    ("SCTP_STRESS: query ms=", " d_out:", " Fwd:", " SackCount:", "SCTP: RX slots=",
+                     "Negotiated DTLS ciphersuite: ", "CORRUPT HEAP", "Guru Meditation", "Store access fault"))]
+            if kept:
+                record({"type": "peer_query", "lines": kept})
 
     def read_harness():
-        nonlocal signaling_url, result_obj
+        nonlocal signaling_url, result_obj, samples, summary
         for line in proc.stdout:
             line = line.strip()
             if not line:
@@ -493,12 +526,20 @@ def run_pc_case(
             print(f"[JS] {line}", flush=True)
             try:
                 obj = json.loads(line)
-                if obj.get("type") == "ready":
-                    signaling_url = obj.get("signaling_url")
-                elif obj.get("type") == "result":
-                    result_obj = obj
-            except Exception:
-                pass
+            except json.JSONDecodeError:
+                continue
+            kind = obj.get("type")
+            if kind in ("stress_start", "stress_sample", "stress_final", "result"):
+                record_queries()
+                record(obj)
+            if kind == "ready":
+                signaling_url = obj.get("signaling_url")
+            elif kind == "stress_sample" and obj.get("index") == samples + 1:
+                samples += 1
+            elif kind == "stress_final":
+                summary = obj
+            elif kind == "result":
+                result_obj = obj
 
     t = threading.Thread(target=read_harness, daemon=True)
     t.start()
@@ -518,7 +559,7 @@ def run_pc_case(
         mon.send_cmd(f"ut_pc {signaling_url}")
 
         try:
-            proc.wait(timeout=max(90, drop_hs_ms / 1000.0 + 60))
+            proc.wait(timeout=seconds + 165 if stress else 200 if scenario == "bench" else max(90, drop_hs_ms / 1000.0 + 60))
         except subprocess.TimeoutExpired:
             detail = f"harness timeout scenario={scenario} drop_hs_ms={drop_hs_ms}"
             print(f"FAIL: {detail}", file=sys.stderr)
@@ -526,10 +567,27 @@ def run_pc_case(
         t.join(timeout=5)
         esp_pass = mon.wait_for("[UT] PASS ut_pc", timeout_s=15, since=idx)
 
-        if proc.returncode != 0 or not result_obj or not result_obj.get("ok") or not esp_pass:
+        marker = "Negotiated DTLS ciphersuite: "
+        line = mon.find_since(marker, idx) if stress or scenario == "bench" else None
+        suite = line.partition(marker)[2].split()[0] if line else ""
+        cipher_ok = expected in suite.upper().replace("_", "-")
+        if stress or scenario == "bench":
+            print(f"[peer-ut] DTLS requested={cipher} negotiated={suite or 'unknown'}", flush=True)
+        stress_ok = not stress or (summary and summary.get("ok") and samples == seconds // 10
+                                   and not mon.find_since("[UT] FAIL", idx))
+        passed = bool(stress_ok and cipher_ok and esp_pass and result_obj
+                      and result_obj.get("ok") and proc.returncode == 0)
+        if stress:
+            record_queries()
+            record({"type": "verification", "samples": samples, "expected": seconds // 10,
+                    "requestedCipher": cipher, "negotiatedCipher": suite or None,
+                    "esp_pass": bool(esp_pass), "ok": passed})
+        if not passed:
             err = ""
             if result_obj and result_obj.get("error"):
                 err = str(result_obj.get("error")).splitlines()[0][:240]
+            elif not cipher_ok:
+                err = f"DTLS requested {cipher}, negotiated {suite or 'unknown'}"
             fail_line = mon.find_since("[UT] FAIL", idx)
             detail = fail_line or err or (
                 f"scenario={scenario} drop_hs_ms={drop_hs_ms} rc={proc.returncode} esp_pass={bool(esp_pass)}"
@@ -547,6 +605,8 @@ def run_pc_case(
             except Exception:
                 pass
         t.join(timeout=2)
+        if log is not None:
+            log.close()
 
 
 def main() -> int:

@@ -78,7 +78,7 @@ static void init_console(void)
 #endif
     esp_console_cmd_t cmds[] = {
         { .command = "wifi",     .help = "wifi <ssid> [password]",                         .func = wifi_cli },
-        { .command = "ut_local", .help = "ut_local [all|sctp|codecs|transformer|dc|twcc|remb|sdp|renego|reuse]", .func = ut_local_cli },
+        { .command = "ut_local", .help = "ut_local [all|sctp|blocking|codecs|transformer|dc|twcc|remb|sdp|renego|reuse|ice_restart]", .func = ut_local_cli },
         { .command = "ut_steady", .help = "ut_steady  open, settle, close x8; each steady heap vs previous", .func = ut_steady_cli },
         { .command = "ut_pc",    .help = "ut_pc <http://ip:port> [answer|offer] [tmo_ms]", .func = ut_pc_cli },
         { .command = "stop",     .help = "No-op (compatibility with UT runner)",           .func = stop_cli },

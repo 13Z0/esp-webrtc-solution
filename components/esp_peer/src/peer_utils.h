@@ -35,6 +35,8 @@ void peer_atomic_inc(atomic_int *v);
 int peer_atomic_load(atomic_int *v);
 int peer_atomic_dec(atomic_int *v);
 int peer_atomic_exchange(atomic_int *v, int n);
+int peer_atomic_or(atomic_int *v, int mask);
+int peer_atomic_and(atomic_int *v, int mask);
 
 /* Internal: read current DTLS cipher preference for handshake config. */
 esp_peer_dtls_cipher_pref_t peer_get_dtls_cipher_pref(void);

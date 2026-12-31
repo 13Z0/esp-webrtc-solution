@@ -490,6 +490,19 @@ typedef struct {
      */
     int (*set_rtp_transformer)(esp_peer_handle_t handle, esp_peer_rtp_transform_role_t role,
                                esp_peer_rtp_transform_cb_t *transform_cb, void *ctx);
+
+    /**
+     * @brief  Restart ICE on an active peer connection
+     *
+     * @param[in]  peer  Peer handle
+     *
+     * @return
+     *       - ESP_PEER_ERR_NONE         ICE restart scheduled
+     *       - ESP_PEER_ERR_INVALID_ARG  Invalid argument
+     *       - ESP_PEER_ERR_WRONG_STATE  Not in a restartable state
+     *       - ESP_PEER_ERR_NOT_SUPPORT  Not support
+     */
+    int (*restart_ice)(esp_peer_handle_t peer);
 } esp_peer_ops_t;
 
 /**
@@ -568,6 +581,25 @@ int esp_peer_close_data_channel(esp_peer_handle_t peer, const char *label);
 int esp_peer_update_ice_info(esp_peer_handle_t peer, esp_peer_role_t role, esp_peer_ice_server_cfg_t* server, int server_num);
 
 /**
+ * @brief  Restart ICE on an active peer connection
+ *
+ * @note  Follows browser `RTCPeerConnection.restartIce()` semantics: generates new
+ *        local ICE credentials, re-gathers local candidates, and emits a new SDP offer
+ *        via `on_msg`. If the remote peer keeps the same DTLS fingerprint (and
+ *        `a=tls-id`, if present), the existing DTLS session, SRTP keys, and SCTP data
+ *        channels are preserved without a DTLS re-handshake.
+ *
+ * @param[in]  peer  Peer handle
+ *
+ * @return
+ *       - ESP_PEER_ERR_NONE         ICE restart scheduled
+ *       - ESP_PEER_ERR_INVALID_ARG  Invalid argument
+ *       - ESP_PEER_ERR_WRONG_STATE  Not in a restartable state
+ *       - ESP_PEER_ERR_NOT_SUPPORT  Not support
+ */
+int esp_peer_restart_ice(esp_peer_handle_t peer);
+
+/**
  * @brief  Set RTP transformer for peer
  *
  * @param[in]  handle        Peer handle
@@ -639,6 +671,30 @@ int esp_peer_send_audio(esp_peer_handle_t peer, esp_peer_audio_frame_t *info);
  *       - ESP_PEER_ERR_WOULD_BLOCK  Data channel buffer is full, need sleep some time and retry later
  */
 int esp_peer_send_data(esp_peer_handle_t peer, esp_peer_data_frame_t *frame);
+
+/**
+ * @brief Send one reliable data-channel message from a producer task.
+ *
+ * The default peer borrows frame->data until this function returns. Keep it
+ * valid and unchanged during the call. Success means the last fragment has
+ * been submitted, not acknowledged. The send cache need only hold one SCTP
+ * packet (1200 bytes); the receiver must be able to reassemble the message.
+ *
+ * Run esp_peer_main_loop() on a separate task to process acknowledgements.
+ * This call can wait until disconnect if the receiver stops making progress.
+ * esp_peer_disconnect() cancels a pending send with ESP_PEER_ERR_WRONG_STATE
+ * before issuing the disconnect notification. Join the producer before
+ * closing the peer. Already transmitted data cannot be recalled.
+ * Classic SCTP DATA requires consecutive fragments: another producer can
+ * receive WOULD_BLOCK while this message is being fragmented.
+ *
+ * @return ESP_PEER_ERR_NONE on submission, ESP_PEER_ERR_NOT_SUPPORT for
+ *         partial reliability over UDP or unsupported implementations,
+ *         ESP_PEER_ERR_WRONG_STATE on cancellation or a main-loop call,
+ *         ESP_PEER_ERR_OVER_LIMITED for an insufficient receive budget,
+ *         or a peer error.
+ */
+int esp_peer_send_data_blocking(esp_peer_handle_t peer, esp_peer_data_frame_t *frame);
 
 /**
  * @brief  Run peer connection main loop

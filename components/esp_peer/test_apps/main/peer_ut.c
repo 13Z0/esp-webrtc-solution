@@ -14,12 +14,15 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "freertos/queue.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_wifi.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_peer_default.h"
 #include "peer_ut.h"
+#include "stress_sctp.h"
 
 typedef struct {
     bool    valid;
@@ -183,6 +186,9 @@ typedef struct ut_local_peer {
     volatile uint32_t     remb_last_bps;
     volatile uint32_t     remb_last_ssrc;
     volatile int          failed_cnt;
+    volatile int          connecting_cnt;
+    volatile int          connected_cnt;
+    volatile int          disconnected_cnt;
     volatile int          new_conn_cnt;
     volatile int          track_aud_added;
     volatile int          track_aud_removed;
@@ -220,6 +226,9 @@ static int ut_local_on_state(esp_peer_state_t state, void *ctx)
     if (state == ESP_PEER_STATE_CONNECTED) {
         p->connected = true;
         p->disconnected = false;
+        p->connected_cnt++;
+    } else if (state == ESP_PEER_STATE_CONNECTING) {
+        p->connecting_cnt++;
     } else if (state == ESP_PEER_STATE_DATA_CHANNEL_CONNECTED) {
         p->dc_connected = true;
     } else if (state == ESP_PEER_STATE_DATA_CHANNEL_OPENED) {
@@ -227,6 +236,7 @@ static int ut_local_on_state(esp_peer_state_t state, void *ctx)
     } else if (state == ESP_PEER_STATE_DISCONNECTED) {
         p->connected = false;
         p->disconnected = true;
+        p->disconnected_cnt++;
     } else if (state == ESP_PEER_STATE_CONNECT_FAILED) {
         p->connected = false;
         p->disconnected = true;
@@ -1937,8 +1947,250 @@ static int case_reuse_conn(void)
     return 0;
 }
 
+static int case_ice_restart(void)
+{
+    if (esp_peer_restart_ice(NULL) != ESP_PEER_ERR_INVALID_ARG) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart NULL guard");
+        return -1;
+    }
+
+    ut_local_peer_t *peers = NULL;
+    esp_peer_default_cfg_t dcfgs[2] = {
+        { .agent_recv_timeout = 50, .keep_role = true },
+        { .agent_recv_timeout = 50, .keep_role = true },
+    };
+    esp_peer_cfg_t cfgs[2] = {
+        {
+            .audio_dir = ESP_PEER_MEDIA_DIR_SEND_RECV,
+            .audio_info = { .codec = ESP_PEER_AUDIO_CODEC_G711A, .sample_rate = 8000, .channel = 1 },
+            .enable_data_channel = true,
+            .no_auto_reconnect = true,
+        },
+        {
+            .audio_dir = ESP_PEER_MEDIA_DIR_SEND_RECV,
+            .audio_info = { .codec = ESP_PEER_AUDIO_CODEC_G711A, .sample_rate = 8000, .channel = 1 },
+            .enable_data_channel = true,
+            .no_auto_reconnect = true,
+        },
+    };
+    if (ut_start_two_peers(&peers, cfgs, dcfgs, true) != 0) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart initial connect");
+        return -1;
+    }
+
+    char u0_before[64] = { 0 }, fp0_before[160] = { 0 }, tid0_before[64] = { 0 };
+    ut_extract_sdp_val(peers[0].last_local_sdp, "a=ice-ufrag:", u0_before, sizeof(u0_before));
+    ut_extract_sdp_val(peers[0].last_local_sdp, "a=fingerprint:", fp0_before, sizeof(fp0_before));
+    ut_extract_sdp_val(peers[0].last_local_sdp, "a=tls-id:", tid0_before, sizeof(tid0_before));
+
+    /* 1. Offerer-initiated ICE restart keeps DTLS session and SCTP open */
+    int c0_before = peers[0].connecting_cnt;
+    int c1_before = peers[1].connecting_cnt;
+    int d0_before = peers[0].disconnected_cnt;
+    int d1_before = peers[1].disconnected_cnt;
+    int conn0_before = peers[0].connected_cnt;
+    int conn1_before = peers[1].connected_cnt;
+    peers[0].have_local_sdp = false;
+    peers[1].have_local_sdp = false;
+    if (esp_peer_restart_ice(peers[0].peer) != ESP_PEER_ERR_NONE) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart esp_peer_restart_ice(0)");
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+    int64_t dl = ut_now_ms() + 10000;
+    while (ut_now_ms() < dl &&
+           (peers[0].connected_cnt <= conn0_before || peers[1].connected_cnt <= conn1_before)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (peers[0].connected_cnt <= conn0_before || peers[1].connected_cnt <= conn1_before) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart offerer restart timeout");
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+    char u0_after[64] = { 0 }, fp0_after[160] = { 0 }, tid0_after[64] = { 0 };
+    ut_extract_sdp_val(peers[0].last_local_sdp, "a=ice-ufrag:", u0_after, sizeof(u0_after));
+    ut_extract_sdp_val(peers[0].last_local_sdp, "a=fingerprint:", fp0_after, sizeof(fp0_after));
+    ut_extract_sdp_val(peers[0].last_local_sdp, "a=tls-id:", tid0_after, sizeof(tid0_after));
+    if (strcmp(u0_before, u0_after) == 0 ||
+        strcmp(fp0_before, fp0_after) != 0 ||
+        strcmp(tid0_before, tid0_after) != 0 ||
+        peers[0].connecting_cnt != c0_before ||
+        peers[1].connecting_cnt != c1_before ||
+        peers[0].disconnected_cnt != d0_before ||
+        peers[1].disconnected_cnt != d1_before) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart offerer invariants u=%s/%s conn=%d/%d disc=%d/%d",
+                 u0_before, u0_after,
+                 peers[0].connecting_cnt - c0_before, peers[1].connecting_cnt - c1_before,
+                 peers[0].disconnected_cnt - d0_before, peers[1].disconnected_cnt - d1_before);
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+
+    /* Verify media + data flow immediately after ICE restart without DTLS handshake */
+    peers[0].audio_rx_cnt = peers[1].audio_rx_cnt = 0;
+    peers[0].str_rx_cnt = peers[1].str_rx_cnt = 0;
+    uint8_t pcm[160];
+    memset(pcm, 0x55, sizeof(pcm));
+    for (int n = 0; n < 3; n++) {
+        esp_peer_audio_frame_t af = { .pts = (uint32_t)(n * 20), .data = pcm, .size = sizeof(pcm) };
+        esp_peer_send_audio(peers[0].peer, &af);
+        esp_peer_send_audio(peers[1].peer, &af);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    const char *msg = "after-restart";
+    esp_peer_data_frame_t df = {
+        .type = ESP_PEER_DATA_CHANNEL_STRING,
+        .data = (uint8_t *)msg,
+        .size = (int)strlen(msg),
+    };
+    esp_peer_send_data(peers[0].peer, &df);
+    esp_peer_send_data(peers[1].peer, &df);
+    dl = ut_now_ms() + 4000;
+    while (ut_now_ms() < dl &&
+           (peers[0].audio_rx_cnt < 1 || peers[1].audio_rx_cnt < 1 ||
+            peers[0].str_rx_cnt < 1 || peers[1].str_rx_cnt < 1)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (peers[0].audio_rx_cnt < 1 || peers[1].audio_rx_cnt < 1 ||
+        peers[0].str_rx_cnt < 1 || peers[1].str_rx_cnt < 1) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart flow a=%d/%d d=%d/%d",
+                 peers[0].audio_rx_cnt, peers[1].audio_rx_cnt,
+                 peers[0].str_rx_cnt, peers[1].str_rx_cnt);
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+
+    /* 2. Answerer-initiated ICE restart keeps DTLS session */
+    conn0_before = peers[0].connected_cnt;
+    conn1_before = peers[1].connected_cnt;
+    if (esp_peer_restart_ice(peers[1].peer) != ESP_PEER_ERR_NONE) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart esp_peer_restart_ice(1)");
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+    dl = ut_now_ms() + 10000;
+    while (ut_now_ms() < dl &&
+           (peers[0].connected_cnt <= conn0_before || peers[1].connected_cnt <= conn1_before)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (peers[0].connected_cnt <= conn0_before || peers[1].connected_cnt <= conn1_before ||
+        peers[0].connecting_cnt != c0_before || peers[1].connecting_cnt != c1_before) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart answerer restart c=%d/%d",
+                 peers[0].connecting_cnt - c0_before, peers[1].connecting_cnt - c1_before);
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+
+    /* 3. Remote fingerprint change must trigger DTLS re-handshake */
+    peers[0].pause_sdp_forward = true;
+    peers[1].pause_sdp_forward = true;
+    int c1_pre_fp = peers[1].connecting_cnt;
+    char *mut_sdp = malloc(UT_SDP_BUF_SIZE);
+    if (mut_sdp) {
+        snprintf(mut_sdp, UT_SDP_BUF_SIZE, "%s", peers[0].last_local_sdp);
+        char *fp = mut_sdp;
+        while ((fp = strstr(fp, "a=fingerprint:sha-256 ")) != NULL) {
+            fp += strlen("a=fingerprint:sha-256 ");
+            fp[0] = (fp[0] == '0') ? '1' : '0';
+        }
+        esp_peer_msg_t m = {
+            .type = ESP_PEER_MSG_TYPE_SDP,
+            .data = (uint8_t *)mut_sdp,
+            .size = (int)strlen(mut_sdp),
+        };
+        esp_peer_send_msg(peers[1].peer, &m);
+        free(mut_sdp);
+    }
+    dl = ut_now_ms() + 3000;
+    while (ut_now_ms() < dl && peers[1].connecting_cnt <= c1_pre_fp) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if (peers[1].connecting_cnt <= c1_pre_fp) {
+        ESP_LOGE(TAG, "[UT] FAIL case_ice_restart fingerprint change did not trigger DTLS");
+        ut_close_peers(peers, 2);
+        return -1;
+    }
+
+    ESP_LOGI(TAG, "[UT] PASS case_ice_restart");
+    ut_close_peers(peers, 2);
+    return 0;
+}
+
+typedef struct {
+    ut_local_peer_t *peer;
+    SemaphoreHandle_t done;
+    int rc;
+} ut_blocking_send_t;
+
+static void ut_blocking_send_task(void *arg)
+{
+    ut_blocking_send_t *tx = arg;
+    uint8_t *data = ut_make_bulk("BULK", 7, 8192);
+    esp_peer_data_frame_t frame = {
+        .type = ESP_PEER_DATA_CHANNEL_DATA, .stream_id = tx->peer->stream_id,
+        .data = data, .size = 8192,
+    };
+    tx->rc = data ? esp_peer_send_data_blocking(tx->peer->peer, &frame) : ESP_PEER_ERR_NO_MEM;
+    free(data);
+    xSemaphoreGive(tx->done);
+    vTaskDelete(NULL);
+}
+
+static int case_sctp_blocking(void)
+{
+    ut_local_peer_t *peers = NULL;
+    esp_peer_default_cfg_t dcfgs[2] = {0};
+    esp_peer_cfg_t cfgs[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        dcfgs[i].agent_recv_timeout = 5;
+        dcfgs[i].data_ch_cfg.send_cache_size = 1200;
+        dcfgs[i].data_ch_cfg.recv_cache_size = 8192;
+        cfgs[i].audio_dir = ESP_PEER_MEDIA_DIR_NONE;
+        cfgs[i].video_dir = ESP_PEER_MEDIA_DIR_NONE;
+        cfgs[i].enable_data_channel = cfgs[i].manual_ch_create = cfgs[i].no_auto_reconnect = true;
+    }
+    if (ut_start_two_peers(&peers, cfgs, dcfgs, false) != 0) return -1;
+    int ret = -1;
+    ut_blocking_send_t tx = { .peer = peers, .done = xSemaphoreCreateBinary() };
+    esp_peer_data_channel_cfg_t ch = {
+        .type = ESP_PEER_DATA_CHANNEL_RELIABLE, .ordered = true, .label = "stream",
+    };
+    int64_t dl = ut_now_ms() + 5000;
+    while ((!peers[0].dc_connected || !peers[1].dc_connected) && ut_now_ms() < dl) vTaskDelay(1);
+    if (!tx.done || !peers[0].dc_connected || !peers[1].dc_connected ||
+        esp_peer_create_data_channel(peers[0].peer, &ch) != 0) goto cleanup;
+    while ((!peers[0].dc_opened || !peers[1].dc_opened) && ut_now_ms() < dl) vTaskDelay(1);
+    if (!peers[0].dc_opened || !peers[1].dc_opened) goto cleanup;
+    for (int i = 0; i < 2; i++) {
+        if (i) {
+            /* Stop the receiver so no SACK can release the second fragment. */
+            peers[1].running = false;
+            while (!peers[1].stopped) vTaskDelay(1);
+        }
+        if (xTaskCreate(ut_blocking_send_task, "ut_block", 8192, &tx, 5, NULL) != pdPASS) goto cleanup;
+        if (xSemaphoreTake(tx.done, pdMS_TO_TICKS(i ? 150 : 5000)) != pdTRUE) {
+            esp_peer_disconnect(peers[0].peer);
+            xSemaphoreTake(tx.done, portMAX_DELAY);
+            if (!i || tx.rc != ESP_PEER_ERR_WRONG_STATE) goto cleanup;
+        } else {
+            if (i || tx.rc != 0) goto cleanup;
+            dl = ut_now_ms() + 2000;
+            while (!peers[1].bulk_ok_count && ut_now_ms() < dl) vTaskDelay(1);
+            if (peers[1].bulk_ok_count != 1 || peers[1].bulk_bad_count) goto cleanup;
+        }
+    }
+    ESP_LOGI(TAG, "[UT] PASS case_sctp_blocking TX=1200 payload=8192 disconnect=%d", tx.rc);
+    ret = 0;
+cleanup:
+    if (ret) ESP_LOGE(TAG, "[UT] FAIL case_sctp_blocking rc=%d received=%d", tx.rc, peers[1].bulk_ok_count);
+    if (tx.done) vSemaphoreDelete(tx.done);
+    ut_close_peers(peers, 2);
+    return ret;
+}
+
 static const ut_local_case_t ut_local_cases[] = {
     { "sctp",        case_sctp_quiet_and_bulk },
+    { "blocking",    case_sctp_blocking },
     { "codecs",      case_audio_video_codecs_and_caps },
     { "transformer", case_rtp_transformer },
     { "dc",          case_data_channels_api },
@@ -1947,6 +2199,7 @@ static const ut_local_case_t ut_local_cases[] = {
     { "sdp",         case_sdp_compliance },
     { "renego",      case_renego_and_api_guards },
     { "reuse",       case_reuse_conn },
+    { "ice_restart", case_ice_restart },
 };
 
 int peer_ut_run_local_case(const char *case_name)
@@ -2156,6 +2409,13 @@ int peer_ut_run_steady(void)
 #define UT_CMD_QUEUE_LEN 16
 
 typedef struct {
+    int size;
+    int count;
+    int channels;
+    bool blocking;
+} ut_burst_t;
+
+typedef struct {
     esp_peer_handle_t peer;
     SemaphoreHandle_t lock;
     volatile bool     running;
@@ -2186,6 +2446,13 @@ typedef struct {
     int               reply_head;
     int               reply_tail;
     int               reply_count;
+    QueueHandle_t     bench_queue;
+    SemaphoreHandle_t bench_stopped;
+    uint16_t          bench_sid[2];
+    bool              bench_open[2];
+    ut_burst_t        rx_burst;
+    int               rx_count[2];
+    stress_sctp_t    *stress;
 } ut_pc_ctx_t;
 
 static void ut_pc_queue_reply(ut_pc_ctx_t *u, const char *text)
@@ -2197,6 +2464,80 @@ static void ut_pc_queue_reply(ut_pc_ctx_t *u, const char *text)
         u->reply_count++;
     }
     xSemaphoreGive(u->lock);
+}
+
+/* The producer must be separate from ut_pc_task, which processes SACKs.
+ * Reusing the same buffer on return also exercises caller ownership. */
+extern void measure_enable(bool enable);
+
+static void ut_bench_producer(void *arg)
+{
+    ut_pc_ctx_t *u = arg;
+    ut_burst_t b;
+    while (u->running) {
+        if (xQueueReceive(u->bench_queue, &b, pdMS_TO_TICKS(100)) != pdTRUE) continue;
+        uint8_t *data = malloc(b.size);
+        int rc = data ? ESP_PEER_ERR_NONE : ESP_PEER_ERR_NO_MEM;
+        int64_t start = esp_timer_get_time();
+#ifdef UT_BENCH_MEASURE
+        printf("[MEASURE] --- TX size=%d count=%d ch=%d blocking=%d ---\n", b.size, b.count, b.channels, b.blocking);
+        measure_enable(true);
+#endif
+        for (int i = 0; u->running && !rc && i < b.count; i++) {
+            uint32_t seq = i;
+            memcpy(data, &seq, sizeof(seq));
+            for (int j = 4; j < b.size; j++) data[j] = (uint8_t)(i + j);
+            esp_peer_data_frame_t frame = {
+                .type = ESP_PEER_DATA_CHANNEL_DATA,
+                .stream_id = u->bench_sid[i % b.channels],
+                .data = data, .size = b.size,
+            };
+            if (b.blocking) {
+                rc = esp_peer_send_data_blocking(u->peer, &frame);
+            } else {
+                do {
+                    rc = esp_peer_send_data(u->peer, &frame);
+                    if (rc != ESP_PEER_ERR_WOULD_BLOCK) break;
+                    vTaskDelay(1);
+                } while (u->running && esp_timer_get_time() - start < 30000000);
+            }
+        }
+        free(data);
+#ifdef UT_BENCH_MEASURE
+        measure_enable(false);
+#endif
+        if (rc && u->running) {
+            ESP_LOGE(TAG, "[UT] FAIL bench producer rc=%d", rc);
+            u->failed = true;
+        }
+    }
+    xSemaphoreGive(u->bench_stopped);
+    vTaskDelete(NULL);
+}
+
+static void ut_bench_receive(ut_pc_ctx_t *u, esp_peer_data_frame_t *f)
+{
+    ut_burst_t *b = &u->rx_burst;
+    int k = f->stream_id == u->bench_sid[0] ? 0 : 1;
+    bool ok = k < b->channels && f->stream_id == u->bench_sid[k] && f->size == b->size;
+    uint32_t seq = 0;
+    if (ok) {
+        memcpy(&seq, f->data, sizeof(seq));
+        ok = seq == (uint32_t)(u->rx_count[k] * b->channels + k);
+        for (int i = 4; ok && i < f->size; i++) ok = f->data[i] == (uint8_t)(seq + i);
+    }
+    if (!ok) {
+        ESP_LOGE(TAG, "[UT] FAIL bench RX sid=%u seq=%u size=%d", f->stream_id, (unsigned)seq, f->size);
+        u->failed = true;
+        return;
+    }
+    u->rx_count[k]++;
+    if (u->rx_count[0] + u->rx_count[1] == b->count) {
+        char ack[64];
+        snprintf(ack, sizeof(ack), "received:%d:%d", u->rx_count[0], u->rx_count[1]);
+        b->channels = 0;
+        ut_pc_queue_reply(u, ack);
+    }
 }
 
 static void ut_pc_send_bulk(ut_pc_ctx_t *u, int idx, int size)
@@ -2228,6 +2569,7 @@ static void ut_pc_task(void *arg)
     ut_pc_ctx_t *u = (ut_pc_ctx_t *)arg;
     while (u->running) {
         esp_peer_main_loop(u->peer);
+        if (u->stress) stress_sctp_query(u->stress);
 
         while (u->reply_count > 0) {
             char copy[UT_ECHO_BUF_SIZE];
@@ -2260,7 +2602,17 @@ static void ut_pc_task(void *arg)
                 .data = (uint8_t *)copy,
                 .size = (int)strlen(copy),
             };
-            esp_peer_send_data(u->peer, &f);
+            int rc = esp_peer_send_data(u->peer, &f);
+#ifdef UT_BENCH_MEASURE
+            if (strncmp(copy, "received:", 9) == 0 && rc == ESP_PEER_ERR_NONE) {
+                measure_enable(false);
+            }
+#endif
+            if ((u->bench_queue || u->stress) && rc == ESP_PEER_ERR_WOULD_BLOCK) {
+                ut_pc_queue_reply(u, copy);
+                break;
+            }
+            if ((u->bench_queue || u->stress) && rc != ESP_PEER_ERR_NONE) u->failed = true;
             if (strcmp(copy, "echo:__ut_done__") == 0) {
                 vTaskDelay(pdMS_TO_TICKS(250));
                 u->done = true;
@@ -2273,7 +2625,7 @@ static void ut_pc_task(void *arg)
                 uint8_t pcm[160];
                 memset(pcm, (uint8_t)(u->audio_tx_count & 0xff), sizeof(pcm));
                 esp_peer_audio_frame_t af = {
-                    .pts = (uint32_t)(u->audio_tx_count * 160),
+                    .pts = (uint32_t)now, /* esp_peer converts milliseconds to RTP ticks. */
                     .data = pcm,
                     .size = sizeof(pcm),
                 };
@@ -2290,7 +2642,7 @@ static void ut_pc_task(void *arg)
                 fill_h264_pattern(h264, sizeof(h264), (u->video_tx_count % 10 == 0) ? 0x65 : 0x41,
                                   0x55, (uint32_t)u->video_tx_count);
                 esp_peer_video_frame_t vf = {
-                    .pts = (uint32_t)(u->video_tx_count * 3600),
+                    .pts = (uint32_t)now, /* Do not scale a 90 kHz timestamp twice. */
                     .data = h264,
                     .size = sizeof(h264),
                 };
@@ -2301,7 +2653,7 @@ static void ut_pc_task(void *arg)
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay((u->bench_queue || u->stress) ? 1 : pdMS_TO_TICKS(10));
     }
     u->stopped = true;
     vTaskDelete(NULL);
@@ -2332,7 +2684,10 @@ static int ut_pc_on_ch_open(esp_peer_data_channel_info_t *ch, void *ctx)
 {
     ut_pc_ctx_t *u = (ut_pc_ctx_t *)ctx;
     if (ch) {
-        u->stream_id = ch->stream_id;
+        int k = ch->label && strcmp(ch->label, "ut2") == 0 ? 1 : 0;
+        u->bench_sid[k] = ch->stream_id;
+        u->bench_open[k] = true;
+        if (!k) u->stream_id = ch->stream_id;
     }
     u->dc_opened = true;
     return 0;
@@ -2384,6 +2739,22 @@ static int ut_pc_on_data(esp_peer_data_frame_t *frame, void *ctx)
     if (!frame || !frame->data || frame->size <= 0) {
         return 0;
     }
+    if (u->stress && (frame->type == ESP_PEER_DATA_CHANNEL_DATA ||
+                      (frame->size >= 7 && !memcmp(frame->data, "stress:", 7)))) {
+        if (frame->type == ESP_PEER_DATA_CHANNEL_STRING && frame->size == 12 &&
+            !memcmp(frame->data, "stress:start", 12)) {
+            if (!u->bench_open[0] || !u->bench_open[1] || stress_sctp_start(u->stress, u->bench_sid) != 0) {
+                u->failed = true;
+            }
+        } else {
+            stress_sctp_receive(u->stress, frame);
+        }
+        return 0;
+    }
+    if (u->bench_queue && frame->type == ESP_PEER_DATA_CHANNEL_DATA) {
+        ut_bench_receive(u, frame);
+        return 0;
+    }
     if (frame->size >= 5 && memcmp(frame->data, "BULK:", 5) == 0) {
         int idx = -1;
         char ack[64];
@@ -2402,6 +2773,30 @@ static int ut_pc_on_data(esp_peer_data_frame_t *frame, void *ctx)
     int copy = frame->size < (int)sizeof(in) - 1 ? frame->size : (int)sizeof(in) - 1;
     memcpy(in, frame->data, (size_t)copy);
     in[copy] = '\0';
+    if (u->bench_queue && (!strncmp(in, "tx:", 3) || !strncmp(in, "rx:", 3))) {
+        ut_burst_t b = {0};
+        int blocking;
+        if (sscanf(in + 3, "%d:%d:%d:%d", &b.size, &b.count, &b.channels, &blocking) != 4 ||
+            b.size < 16 || b.size > 65536 || b.count < 1 || b.count > 4096 ||
+            b.channels < 1 || b.channels > 2 || b.count % b.channels ||
+            !u->bench_open[0] || (b.channels == 2 && !u->bench_open[1])) {
+            u->failed = true;
+            return 0;
+        }
+        b.blocking = blocking != 0;
+        if (in[0] == 't') {
+            if (xQueueSend(u->bench_queue, &b, 0) != pdTRUE) u->failed = true;
+        } else {
+            u->rx_burst = b;
+            u->rx_count[0] = u->rx_count[1] = 0;
+#ifdef UT_BENCH_MEASURE
+            printf("[MEASURE] --- RX size=%d count=%d ch=%d ---\n", b.size, b.count, b.channels);
+            measure_enable(true);
+#endif
+            ut_pc_queue_reply(u, "ready");
+        }
+        return 0;
+    }
     ESP_LOGI(TAG, "[UT] rx data: %s", in);
 
     if (strncmp(in, "__ut_send_bulk__:", 17) == 0) {
@@ -2555,6 +2950,12 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
     bool video = false;
     bool twcc = false;
     bool remb = false;
+    bool bench = false;
+    int stress_seconds = 0, stress_size = 0;
+    bool producer_started = false;
+    bool restore_ps = false;
+    wifi_ps_type_t saved_ps = WIFI_PS_NONE;
+    int tx_cache = 32768, rx_cache = 32768;
     char *ice_url = NULL;
     char *ice_user = NULL;
     char *ice_pass = NULL;
@@ -2571,6 +2972,24 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
         video = ut_json_get_bool(cfg_json, "video", false);
         twcc = ut_json_get_bool(cfg_json, "twcc", false);
         remb = ut_json_get_bool(cfg_json, "remb", false);
+        bench = ut_json_get_bool(cfg_json, "bench", false);
+        stress_seconds = ut_json_get_int(cfg_json, "stress_seconds", 0);
+        stress_size = ut_json_get_int(cfg_json, "stress_size", 1152);
+        if (stress_seconds < 0 || stress_seconds > 86400 || (stress_seconds && bench)) goto cleanup;
+        if (bench || stress_seconds) {
+            tx_cache = ut_json_get_int(cfg_json, "tx_cache", 8192);
+            rx_cache = ut_json_get_int(cfg_json, "rx_cache", 65536);
+            if (tx_cache < 1200 || tx_cache > 262144 || rx_cache < 1200 || rx_cache > 262144) goto cleanup;
+            if (!ut_json_get_bool(cfg_json, "keep_wifi_ps", false)) {
+                if (esp_wifi_get_ps(&saved_ps) != ESP_OK || esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK) goto cleanup;
+                restore_ps = true;
+            }
+            if (bench) {
+                u->bench_queue = xQueueCreate(1, sizeof(ut_burst_t));
+                u->bench_stopped = xSemaphoreCreateBinary();
+                if (!u->bench_queue || !u->bench_stopped) goto cleanup;
+            }
+        }
         int tmo = ut_json_get_int(cfg_json, "recv_timeout_ms", 0);
         if (tmo > 0) {
             recv_timeout_ms = tmo;
@@ -2583,6 +3002,15 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
         }
         if (ut_json_get_str(cfg_json, "ice_pass", tmp, sizeof(tmp))) {
             ice_pass = strdup(tmp);
+        }
+        if (ut_json_get_str(cfg_json, "cipher", tmp, sizeof(tmp))) {
+            if (strcmp(tmp, "gcm") == 0) {
+                esp_peer_set_dtls_cipher_pref(ESP_PEER_DTLS_CIPHER_AES_GCM);
+            } else if (strcmp(tmp, "chacha") == 0) {
+                esp_peer_set_dtls_cipher_pref(ESP_PEER_DTLS_CIPHER_CHACHA);
+            } else {
+                esp_peer_set_dtls_cipher_pref(ESP_PEER_DTLS_CIPHER_AUTO);
+            }
         }
     }
 
@@ -2600,8 +3028,8 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
         .tcp_support = tcp_support,
         .insecure_skip_turn_cert_verify = true,
         .data_ch_cfg = {
-            .recv_cache_size = 32 * 1024,
-            .send_cache_size = 32 * 1024,
+            .recv_cache_size = rx_cache,
+            .send_cache_size = tx_cache,
         },
         .rtp_cfg = {
             .audio_recv_jitter = {
@@ -2636,6 +3064,7 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
             .fps = 15,
         },
         .enable_data_channel = true,
+        .manual_ch_create = bench || stress_seconds,
         .no_auto_reconnect = true,
         .role = as_offer ? ESP_PEER_ROLE_CONTROLLING : ESP_PEER_ROLE_CONTROLLED,
         .on_state = ut_pc_on_state,
@@ -2658,7 +3087,23 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
         goto cleanup;
     }
 
+    if (stress_seconds) {
+        u->stress = stress_sctp_create(u->peer, stress_size);
+        if (!u->stress) goto cleanup;
+        ESP_LOGI(TAG, "[UT] stress_sctp seconds=%d size=%d TX=%d RX=%d", stress_seconds, stress_size, tx_cache, rx_cache);
+    }
     u->running = true;
+    if (bench) {
+        if (xTaskCreatePinnedToCore(ut_bench_producer, "ut_tx", 8192, u, 5, NULL, 1) != pdPASS) {
+            u->running = false;
+            goto cleanup;
+        }
+        producer_started = true;
+        ESP_LOGI(TAG, "[UT] bench TX=%d RX=%d wifi_ps=%s internal=%u PSRAM=%u", tx_cache, rx_cache,
+                 restore_ps ? "off" : "unchanged",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    }
     if (xTaskCreatePinnedToCore(ut_pc_task, "ut_pc", 12 * 1024, u, 5, NULL, 1) != pdPASS) {
         u->running = false;
         ESP_LOGE(TAG, "[UT] FAIL ut_pc task");
@@ -2740,7 +3185,7 @@ int peer_ut_run_pc(const char *base_url, const char *role_override, int recv_tim
         }
     }
 
-    int64_t dl = ut_now_ms() + 60000;
+    int64_t dl = ut_now_ms() + (stress_seconds ? (stress_seconds + 120) * 1000LL : bench ? 180000 : 60000);
     while (ut_now_ms() < dl && !u->done && !u->failed) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
@@ -2762,6 +3207,16 @@ cleanup:
             vTaskDelay(pdMS_TO_TICKS(10));
         }
     }
+    if (producer_started) {
+        /* A stalled blocking send owns the caller buffer until disconnect. */
+        esp_peer_disconnect(u->peer);
+        xSemaphoreTake(u->bench_stopped, portMAX_DELAY);
+    }
+    stress_sctp_destroy(u->stress);
+    u->stress = NULL;
+    if (u->bench_queue) vQueueDelete(u->bench_queue);
+    if (u->bench_stopped) vSemaphoreDelete(u->bench_stopped);
+    if (restore_ps) esp_wifi_set_ps(saved_ps);
     if (u->peer) {
         esp_peer_close(u->peer);
         u->peer = NULL;
